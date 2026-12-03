@@ -72,11 +72,12 @@ button.pri{background:linear-gradient(135deg,var(--ac),#e8892b);border-color:var
 const $=id=>document.getElementById(id);
 const esc=s=>s.replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const ORDER=[20,1,18,4,13,6,10,15,2,17,3,19,7,16,8,11,14,9,12,5];
-const cfg={x:.5,y:.5,r:.35,rot:0,m:[.35,0,0,.35],d:[0,0]};
+const cfg={x:.5,y:.375,r:.35,rot:0,H:[.35,0,.5,0,.35,.375,0,0]};
 let G={players:[],cur:0,mode:501,dout:true,darts:[],start:501,bust:false,win:false};
 let zoom=1,hwZ=false,zT=null,remT=null,remF=null,remPrev=null,remStill=0,camErr='',photoMode=false,armed=false,manual=false,calib=true,ref=null,prev=null,st='idle',still=0,timer=null,stream=null;
 const vid=$('vid'),cv=$('cv'),wrap=$('wrap');
 const off=document.createElement('canvas');
+setH(cfg.H);
 
 function seg(id){$(id).addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;[...$(id).children].forEach(x=>x.classList.remove('on'));b.classList.add('on')})}
 seg('modeSeg');seg('outSeg');
@@ -108,16 +109,43 @@ async function startCam(){
     camErr='Caméra bloquée ('+(e&&e.name||'erreur')+'). Touchez « Photo » pour scorer avec des photos prises sans bouger le téléphone, ou placez les fléchettes à la main.';$('bPhoto').style.display='';render();
   }
 }
-function fit(){const r=vid.videoWidth/vid.videoHeight;wrap.style.aspectRatio=r;wrap.style.width='min(100%,'+(52*r)+'vh)';draw();place()}
+function fit(){const r=vid.videoWidth/vid.videoHeight;wrap.style.aspectRatio=r;wrap.style.width='min(100%,'+(52*r)+'vh)';setH(cfg.H);draw();place()}
 new ResizeObserver(()=>{draw();place()}).observe(wrap);
 
-function bp(dx,dy,W){const m=cfg.m,a=m[0]*W,b=m[1]*W,c=m[2]*W,d=m[3]*W,t=a*d-b*c;let u=0,v=0;
-  for(let k=0;k<5;k++){const q=1-(u*u+v*v),ex=dx-cfg.d[0]*W*q,ey=dy-cfg.d[1]*W*q;u=(d*ex-b*ey)/t;v=(-c*ex+a*ey)/t}
-  return[u,v]}
+/* homographie cible -> image : (u,v) = coordonnées cible (1 = bord extérieur du double), résultat en fraction de la largeur */
+function inv3(h){
+  const a=h[0],b=h[1],c=h[2],d=h[3],e=h[4],f=h[5],g=h[6],k=h[7];
+  const C11=e-f*k,C12=-(d-f*g),C13=d*k-e*g,C21=-(b-c*k),C22=a-c*g,C23=-(a*k-b*g),C31=b*f-c*e,C32=-(a*f-c*d),C33=a*e-b*d;
+  const det=a*C11+b*C12+c*C13;
+  return[C11/det,C21/det,C31/det,C12/det,C22/det,C32/det,C13/det,C23/det,C33/det];
+}
+function setH(h){cfg.H=h;cfg.Hi=inv3(h);const asp=(wrap.clientWidth/wrap.clientHeight)||4/3;cfg.x=h[2];cfg.y=h[5]*asp}
+function proj(u,v){const h=cfg.H,w=h[6]*u+h[7]*v+1;return[(h[0]*u+h[1]*v+h[2])/w,(h[3]*u+h[4]*v+h[5])/w]}
+function bp(px,py,W){const hi=cfg.Hi,X=px/W,Y=py/W,w=hi[6]*X+hi[7]*Y+hi[8];return[(hi[0]*X+hi[1]*Y+hi[2])/w,(hi[3]*X+hi[4]*Y+hi[5])/w]}
+function ringExt(){let ex=0,ey=0;const c=proj(0,0);for(let t=0;t<36;t++){const a=t*Math.PI/18,p=proj(Math.sin(a),-Math.cos(a));ex=Math.max(ex,Math.abs(p[0]-c[0]));ey=Math.max(ey,Math.abs(p[1]-c[1]))}return[ex,ey]}
+/* score d'un modèle : les anneaux rouges/verts prévus doivent tomber sur des pixels rouges/verts, et inversement */
+function fitScore(h,pix,smp,cm,FW,FH){
+  if(Math.abs(h[6])+Math.abs(h[7])>.6)return -1e9;
+  const hi=inv3(h);if(!isFinite(hi[0]))return -1e9;
+  let a=0;
+  for(const s of smp){
+    const w=h[6]*s[0]+h[7]*s[1]+1,xi=Math.round(((h[0]*s[0]+h[1]*s[1]+h[2])/w)*FW),yi=Math.round(((h[3]*s[0]+h[4]*s[1]+h[5])/w)*FW);
+    a+=(xi>=0&&yi>=0&&xi<FW&&yi<FH&&cm[yi*FW+xi]==s[2])?1:-1;
+  }
+  let b=0;
+  for(const p of pix){
+    const X=p[0]/FW,Y=p[1]/FW,w=hi[6]*X+hi[7]*Y+hi[8],u=(hi[0]*X+hi[1]*Y+hi[2])/w,v=(hi[3]*X+hi[4]*Y+hi[5])/w,ro=Math.hypot(u,v)*170;
+    let e=0;
+    if(ro<6.35)e=1;else if(ro<15.9)e=2;
+    else if((ro>=99&&ro<=107)||(ro>=162&&ro<=170)){let an=Math.atan2(u,-v)*180/Math.PI;an=((an%360)+360)%360;e=(Math.floor(((an+9)%360)/18)%2==0)?1:2}
+    b+=(e==p[2])?1:-1;
+  }
+  return a/smp.length+b/pix.length;
+}
 /* ---------- scoring ---------- */
 function hit(nx,ny){
   const W=wrap.clientWidth,H=wrap.clientHeight;
-  const dx=(nx-cfg.x)*W,dy=(ny-cfg.y)*H;
+  const dx=nx*W,dy=ny*H;
   const q=bp(dx,dy,W),d=Math.hypot(q[0],q[1])*170;
   if(d<6.35)return{pts:50,dbl:true,label:'50',x:nx,y:ny};
   if(d<15.9)return{pts:25,dbl:false,label:'25',x:nx,y:ny};
@@ -187,7 +215,7 @@ function draw(){
   const w=cv.width=wrap.clientWidth,h=cv.height=wrap.clientHeight;if(!w)return;
   const x=cv.getContext('2d');x.clearRect(0,0,w,h);
   const cx=cfg.x*w,cy=cfg.y*h;
-  const P=(u,v)=>{const q=1-(u*u+v*v);return[cx+(cfg.m[0]*u+cfg.m[1]*v+cfg.d[0]*q)*w,cy+(cfg.m[2]*u+cfg.m[3]*v+cfg.d[1]*q)*w]};
+  const P=(u,v)=>{const pr=proj(u,v);return[pr[0]*w,pr[1]*w]};
   x.lineWidth=1.5;x.strokeStyle='rgba(255,230,0,.85)';
   [6.35,15.9,99,107,162,170].forEach(v=>{x.beginPath();for(let t=0;t<=72;t++){const a=t*Math.PI/36,p=P(Math.sin(a)*v/170,-Math.cos(a)*v/170);t?x.lineTo(p[0],p[1]):x.moveTo(p[0],p[1])}x.stroke()});
   for(let k=0;k<20;k++){const a=(cfg.rot+9+18*k)*Math.PI/180,sn=Math.sin(a),cs=-Math.cos(a),p1=P(sn*15.9/170,cs*15.9/170),p2=P(sn,cs);x.beginPath();x.moveTo(p1[0],p1[1]);x.lineTo(p2[0],p2[1]);x.stroke()}
@@ -200,12 +228,12 @@ cv.addEventListener('pointerdown',e=>{cv.setPointerCapture(e.pointerId);ptr(e,tr
 cv.addEventListener('pointermove',e=>{if(e.buttons)ptr(e,false)});
 function ptr(e,down){
   const r=cv.getBoundingClientRect(),nx=(e.clientX-r.left)/r.width,ny=(e.clientY-r.top)/r.height;
-  if(calib){cfg.x=nx;cfg.y=ny;draw();return}
+  if(calib){const asp=wrap.clientWidth/wrap.clientHeight,h=cfg.H,tx=nx-h[2],ty=ny/asp-h[5];setH([h[0]+tx*h[6],h[1]+tx*h[7],h[2]+tx,h[3]+ty*h[6],h[4]+ty*h[7],h[5]+ty,h[6],h[7]]);draw();return}
   if(!down)return;
   if(manual){addDart(hit(nx,ny))}
   else if(G.darts.length){G.darts[G.darts.length-1]=hit(nx,ny);calc();render()}
 }
-$('rs').oninput=e=>{const n=+e.target.value,f=n/cfg.r;cfg.m=cfg.m.map(v=>v*f);cfg.d=cfg.d.map(v=>v*f);cfg.r=n;draw()};
+$('rs').oninput=e=>{const n=+e.target.value,f=n/cfg.r,h=cfg.H.slice();[0,1,3,4,6,7].forEach(k=>h[k]*=f);setH(h);cfg.r=n;draw()};
 $('rr').oninput=e=>{cfg.rot=+e.target.value;draw()};
 $('bCal').onclick=()=>{calib=!calib;$('cal').style.display=calib?'block':'none';$('bCal').classList.toggle('pri',calib)};
 $('bMan').onclick=()=>{manual=!manual;$('bMan').classList.toggle('pri',manual);render()};
@@ -237,7 +265,7 @@ function grab(){
   return{g,FH,d};
 }
 function inBoard(i,FH){
-  const px=i%FW,py=(i/FW)|0,q=bp(px-cfg.x*FW,py-cfg.y*FH,FW);
+  const px=i%FW,py=(i/FW)|0,q=bp(px,py,FW);
   return q[0]*q[0]+q[1]*q[1]<1.1;
 }
 function diff(a,b,collect){
@@ -294,7 +322,7 @@ function autoCal(n,fit){
     if(mx<.25||dl/mx<.4)continue;
     let h=(mx==r?((g-b)/dl+6)%6:mx==g?(b-r)/dl+2:(r-g)/dl+4)*60;
     const red=h<18||h>342,grn=h>85&&h<165;
-    if(red||grn)P.push([i%FW,(i/FW)|0,red?1:0]);
+    if(red||grn)P.push([i%FW,(i/FW)|0,red?1:2]);
   }
   const fail='Cible non détectée : rapprochez-vous, éclairez mieux ou calez à la main.';
   if(P.length<80){msg(fail);return}
@@ -343,16 +371,54 @@ function autoCal(n,fit){
     P.forEach(p=>{const dx=p[0]-gx,dy=p[1]-gy,u=(A[3]*dx-A[1]*dy)/dA,v=(-A[2]*dx+A[0]*dy)/dA;if(u*u+v*v<.0225){sx+=p[0];sy+=p[1];nb++}});
     if(nb<5)break;gx=sx/nb;gy=sy/nb;
   }
-  let ox=gx-cx,oy=gy-cy;if(Math.hypot(ox,oy)>.3*Math.hypot(A[0],A[2])){ox=0;oy=0}
-  cfg.x=cx/FW;cfg.y=cy/FH;cfg.m=A.map(v=>v/FW);cfg.d=[ox/FW,oy/FH*FH/FW];cfg.r=Math.hypot(cfg.m[0],cfg.m[2]);cfg.rot=0;
+  if(Math.hypot(gx-cx,gy-cy)>.3*Math.hypot(A[0],A[2])){gx=cx;gy=cy}
   /* rotation : alternance rouge/vert des secteurs */
+  setH([A[0]/FW,A[1]/FW,gx/FW,A[2]/FW,A[3]/FW,gy/FW,0,0]);
   const band=[];
-  S.forEach(p=>{const q=bp(p[0]-cfg.x*FW,p[1]-cfg.y*FH,FW),ro=Math.hypot(q[0],q[1]);
+  S.forEach(p=>{const q=bp(p[0],p[1],FW),ro=Math.hypot(q[0],q[1]);
     if((ro>.55&&ro<.66)||(ro>.93&&ro<1.04))band.push([Math.atan2(q[0],-q[1])*180/Math.PI,p[2]])});
   let best=0,bs=-1e9;
   for(let ph=-18;ph<=18;ph+=1){let sc2=0;band.forEach(q=>{const a=(((q[0]-ph)%360)+360)%360,kk=Math.floor(((a+9)%360)/18);sc2+=((kk%2==0)==(q[1]==1))?1:-1});if(sc2>bs){bs=sc2;best=ph}}
-  cfg.rot=best;$('rs').value=cfg.r;$('rr').value=best;ref=null;draw();place();if(fit)autoZoom();
-  msg('Cible détectée ✓ Vérifiez que les cercles jaunes collent aux anneaux rouges et verts, sinon ajustez à la main.');
+  const cph=Math.cos(best*Math.PI/180),sph=Math.sin(best*Math.PI/180);
+  let h=[(A[0]*cph+A[1]*sph)/FW,(-A[0]*sph+A[1]*cph)/FW,gx/FW,(A[2]*cph+A[3]*sph)/FW,(-A[2]*sph+A[3]*cph)/FW,gy/FW,0,0];
+  /* ajustement fin : le centre, puis les doubles et les triples, avec la perspective */
+  const cm=new Uint8Array(FW*FH);P.forEach(p=>{cm[p[1]*FW+p[0]]=p[2]});
+  const smp=[];
+  for(let kk=0;kk<20;kk++){const col=kk%2==0?1:2;for(const dt of [-5,0,5]){const a=(18*kk+dt)*Math.PI/180,sn=Math.sin(a),cs=-Math.cos(a);for(const r of [163,166,169,100,103,106])smp.push([sn*r/170,cs*r/170,col])}}
+  for(const r of [0,3,5])smp.push([r/170,0,1]);
+  for(let t=0;t<8;t++){const a=t*Math.PI/4;for(const r of [9,13])smp.push([Math.sin(a)*r/170,-Math.cos(a)*r/170,2])}
+  const stp=Math.max(1,Math.floor(S.length/1200)),pix=S.filter((_,i)=>i%stp==0);
+  const base=[.012,.012,.008,.012,.012,.008,.03,.03],mv=[];
+  for(let k=0;k<8;k++)for(const sg of [1,-1])mv.push((h,sc)=>{const g=h.slice();g[k]+=sg*base[k]*sc;return g});
+  for(const sg of [1,-1]){
+    mv.push((h,sc)=>{const f=1+sg*.02*sc,g=h.slice();g[0]*=f;g[1]*=f;g[3]*=f;g[4]*=f;return g});
+    mv.push((h,sc)=>{const t=sg*.03*sc,c=Math.cos(t),s=Math.sin(t),g=h.slice();g[0]=h[0]*c+h[1]*s;g[1]=-h[0]*s+h[1]*c;g[3]=h[3]*c+h[4]*s;g[4]=-h[3]*s+h[4]*c;return g});
+  }
+  const optim=(h0,s1,s2)=>{
+    let h=h0,score=fitScore(h,pix,smp,cm,FW,FH);
+    for(let sc=s1;sc>s2;sc*=.65){
+      for(let pass=0;pass<4;pass++){
+        let imp=false;
+        for(const m of mv){const g=m(h,sc),v=fitScore(g,pix,smp,cm,FW,FH);if(v>score+1e-9){score=v;h=g;imp=true}}
+        if(!imp)break;
+      }
+    }
+    return{h,score};
+  };
+  /* plusieurs départs (échelle x perspective), on garde les meilleurs puis on affine */
+  let cand=[];
+  for(const k of [1,1.25,1.5,.8])for(const p6 of [0,-.15,.15])for(const p7 of [0,-.15,.15]){
+    const h0=[h[0]*k,h[1]*k,h[2],h[3]*k,h[4]*k,h[5],p6,p7];
+    cand.push(optim(h0,1.5,.3));
+  }
+  cand.sort((a,b)=>b.score-a.score);
+  let bestR=null;
+  for(const c of cand.slice(0,3)){const r=optim(c.h,.5,.08);if(!bestR||r.score>bestR.score)bestR=r}
+  h=bestR.h;const score=bestR.score;
+  setH(h);cfg.rot=0;
+  const E=ringExt();cfg.r=(E[0]+E[1])/2;
+  $('rs').value=cfg.r;$('rr').value=0;ref=null;draw();place();if(fit)autoZoom();
+  msg((score>.8?'Cible détectée ✓':'Calage incertain')+' (qualité '+Math.max(0,Math.round((score+2)/4*100))+' %). Vérifiez que les cercles jaunes collent aux anneaux rouges et verts, sinon ajustez à la main.');
 }
 $('bAuto').onclick=()=>autoCal(0);
 function startRemove(){
@@ -390,7 +456,7 @@ function place(){
   zin.style.transform='translate('+tx+'px,'+ty+'px) scale('+z+')';
 }
 function autoZoom(){
-  const W=wrap.clientWidth,H=wrap.clientHeight,m=cfg.m,ex=Math.hypot(m[0],m[1])*W,ey=Math.hypot(m[2],m[3])*W;
+  const W=wrap.clientWidth,H=wrap.clientHeight,E=ringExt(),ex=E[0]*W,ey=E[1]*W;
   if(!ex||!ey||!W)return;
   const f=Math.min(W/2/ex,H/2/ey)*.92,zs=$('zs');
   const z=hwZ?Math.min(+zs.max,Math.max(+zs.min,zoom*f)):Math.min(4,Math.max(1,f));
